@@ -1,0 +1,12 @@
+node_modules
+dist
+backend/.venv
+backend/__pycache__
+**/__pycache__
+.pytest_cache
+public/samples
+*.log
+.claude
+backend/.venv
+backend/tests/fixtures/user_scale_with_letters.jpeg
+public/__fixtures__

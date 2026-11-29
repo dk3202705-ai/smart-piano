@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.claude
+backend/.venv
+backend/tests
+**/__pycache__
+public/__fixtures__
+public/samples

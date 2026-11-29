@@ -1,0 +1,815 @@
+"""Per-staff symbol analysis: header (clef/key/time), noteheads, stems, beams, dots, rests, barlines."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from .layout import Normalized, Staff
+from .symbols import (
+    CC, CLEF_BASE, KEY_POS, PageSymbols, cc_mask, classify_shape,
+)
+
+ACC_LABELS = ("sharp", "flat", "natural")
+REST_LABELS = ("rest1", "rest2", "rest4", "rest8", "rest16")
+DIGIT_LABELS = tuple(f"digit{d}" for d in range(10)) + ("timeC", "timeCut")
+
+
+@dataclass
+class Header:
+    clef: str | None = None            # "G" | "F" | None (not recognised)
+    clef_score: float = 0.0
+    fifths: int = 0
+    time: tuple[int, int] | None = None
+    end_x: float = 0.0                  # x after which musical content starts
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Head:
+    cx: float
+    cy: float
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    hollow: bool
+    pos: int = 0                        # steps above the bottom line
+    pos_err: float = 0.0
+    stem: tuple[float, float, float] | None = None   # (x, ytop, ybottom)
+    acc: str | None = None
+    dots: int = 0
+    area: float = 0.0                   # opened-blob area in staff-space^2
+    kind: str = ""                      # hollow heads: holeHalf | holeWhole
+    outer_w: float = 0.0
+
+
+@dataclass
+class Chord:
+    heads: list[Head]
+    stem: tuple[float, float, float] | None
+    up: bool = True
+    beams: int = 0
+    dots: int = 0
+    x: float = 0.0
+    duration: float = 1.0               # beats (quarter = 1)
+    x0: float = 0.0
+    x1: float = 0.0
+    low_conf: bool = False
+
+
+@dataclass
+class RestEv:
+    kind: str
+    x: float
+    x0: float
+    x1: float
+    y0: float
+    y1: float
+    dots: int = 0
+    duration: float = 1.0
+
+
+@dataclass
+class StaffAnalysis:
+    staff: Staff
+    header: Header
+    chords: list[Chord]
+    rests: list[RestEv]
+    barlines: list[float]
+    warnings: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+def _assign_ccs(ps: PageSymbols, staves: list[Staff]) -> dict[int, list[CC]]:
+    """Assign each connected component to the nearest staff (by vertical centre)."""
+    out: dict[int, list[CC]] = {s.index: [] for s in staves}
+    centres = np.array([(s.top + s.bottom) / 2 for s in staves])
+    for cc in ps.ccs:
+        k = int(np.argmin(np.abs(centres - cc.cy)))
+        s = staves[k]
+        u = s.unit
+        if abs(cc.cy - centres[k]) > 2 * u + 4.5 * u:
+            continue
+        if cc.x1 < s.x0 - 0.5 * u or cc.x0 > s.x1 + 0.5 * u:
+            continue
+        if cc.h > 14 * u:
+            continue
+        out[s.index].append(cc)
+    return out
+
+
+# ---------------------------------------------------------------------------
+def _max_vertical_run(mask: np.ndarray) -> int:
+    best = 0
+    for col in mask.T:
+        d = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+        st_, en_ = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        if len(st_):
+            best = max(best, int((en_ - st_).max()))
+    return best
+
+
+def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.ndarray | None = None) -> Header:
+    u = staff.unit
+    hd = Header(end_x=staff.x0)
+    # components lying entirely outside the staff band (measure numbers, text) are not header symbols
+    items = sorted([c for c in items if c.x0 >= staff.x0 - 0.3 * u
+                    and min(c.y1, staff.bottom + 0.2 * u) - max(c.y0, staff.top - 0.2 * u) >= min(0.5 * u, c.h - 1)], key=lambda c: c.x0)
+    i = 0
+    # skip the left system barline(s)
+    while i < len(items) and items[i].w < 0.7 * u and items[i].h >= 3.0 * u and items[i].x0 < staff.x0 + 1.5 * u:
+        hd.end_x = max(hd.end_x, items[i].x1)
+        i += 1
+    if i >= len(items):
+        return hd
+    # clef: some fonts draw it from several components (bass clef ball/body, dots): merge the
+    # components that overlap the first one horizontally, plus small dots right after it
+    cc = items[i]
+    group = [cc]
+    gx1 = cc.x1
+    for it in items[i + 1:]:
+        if it.x0 < gx1 - 0.2 * u:
+            group.append(it)
+            gx1 = max(gx1, it.x1)
+        elif max(it.w, it.h) <= 0.75 * u and it.x0 < gx1 + 1.4 * u:
+            group.append(it)
+        else:
+            break
+    dots = group[1:]
+    ux0 = min(c.x0 for c in group); ux1 = max(c.x1 for c in group)
+    uy0 = min(c.y0 for c in group); uy1 = max(c.y1 for c in group)
+    um = np.zeros((uy1 - uy0, ux1 - ux0), bool)
+    for c in group:
+        um[c.y0 - uy0:c.y1 - uy0, c.x0 - ux0:c.x1 - ux0] |= cc_mask(ps, c)
+    lab, sc = classify_shape(um, u, allowed=("clefG", "clefF"))
+    if lab and sc >= 0.3 and cc.x0 < staff.x0 + 5 * u and ((lab == "clefG") == ((uy1 - uy0) >= 4.8 * u)):
+        hd.clef = "G" if lab == "clefG" else "F"
+        hd.clef_score = sc
+        cc.used = True
+        hd.end_x = ux1
+        i += 1
+        for c in dots:
+            c.used = True
+        while i < len(items) and items[i].used:
+            i += 1
+    else:
+        hd.notes.append("clef not recognised")
+    clef = hd.clef or ("G" if staff.pos_in_system == 0 else "F")
+    # key signature
+    kind = None
+    count = 0
+    while i < len(items):
+        c = items[i]
+        if c.x0 - hd.end_x > 1.8 * u or c.h < 1.5 * u or c.h > 3.4 * u or c.w > 1.5 * u:
+            break
+        lab, sc = classify_shape(cc_mask(ps, c), u, allowed=ACC_LABELS)
+        if not lab or sc < 0.4 or lab == "natural":
+            break
+        if kind is not None and lab != kind:
+            break
+        pos = (staff.bottom - c.cy) / (u / 2)
+        if lab == "flat":
+            pos -= 0.5
+        exp = KEY_POS[clef][lab][count] if count < 7 else None
+        if exp is None or abs(pos - exp) > 1.6:
+            break
+        kind = lab
+        count += 1
+        c.used = True
+        hd.end_x = c.x1
+        i += 1
+    if count:
+        hd.fifths = count if kind == "sharp" else -count
+    # time signature
+    digs: list[tuple[CC, str, float]] = []
+    unread = 0
+    j = i
+    last_x = hd.end_x
+    mid = (staff.top + staff.bottom) / 2
+    while j < len(items):
+        c = items[j]
+        if c.x0 - last_x > 2.0 * u or c.h < 1.3 * u or c.h > 4.8 * u or c.w > 2.4 * u:
+            break
+        parts: list[tuple[CC, np.ndarray, float, float]] = []
+        m = cc_mask(ps, c)
+        if c.h > 3.2 * u:       # stacked digits that touch each other: split at the middle line
+            cut = int(round(mid - c.y0))
+            parts = [(c, m[:cut], c.y0, mid), (c, m[cut:], mid, c.y1)]
+        else:
+            parts = [(c, m, c.y0, c.y1)]
+        res = []
+        ok = True
+        for cc_, mm, ya, yb in parts:
+            if mm.size == 0:
+                ok = False
+                break
+            rows = np.flatnonzero(mm.any(axis=1))
+            cols = np.flatnonzero(mm.any(axis=0))
+            if len(rows) == 0:
+                ok = False
+                break
+            mm = mm[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+            lab, sc = classify_shape(mm, u, allowed=DIGIT_LABELS)
+            if not lab or sc < 0.4:
+                ok = False
+                break
+            res.append((cc_, lab, ya + rows[0] + mm.shape[0] / 2, sc, cols[0] + c.x0, mm.shape[1]))
+        if not ok:
+            # a tall, narrow symbol straddling the middle line right after the key signature is a
+            # time signature we cannot read (unusual font): consume it so that its bowls are not
+            # mistaken for hollow noteheads; the metre is then inferred from the measures
+            if (c.h >= 3.0 * u and 1.0 * u <= c.w <= 2.6 * u and abs(c.cy - mid) < 1.2 * u
+                    and _max_vertical_run(m) < 2.8 * u and not (opened is not None and opened[c.y0:c.y1, c.x0:c.x1].any())):
+                c.used = True
+                last_x = c.x1
+                unread += 1
+                j += 1
+                continue
+            break
+        for cc_, lab, cyy, sc, xx, ww in res:
+            digs.append((cc_, lab, cyy))
+        c.used = True
+        last_x = c.x1
+        j += 1
+    if unread and not digs:
+        hd.end_x = last_x
+        hd.notes.append("time signature not readable")
+    if digs:
+        hd.end_x = last_x
+        i = j
+        labs = [d[1] for d in digs]
+        if "timeC" in labs and len(digs) == 1:
+            hd.time = (4, 4)
+        elif "timeCut" in labs and len(digs) == 1:
+            hd.time = (2, 2)
+        else:
+            top = sorted([d for d in digs if d[2] < mid], key=lambda d: d[0].x0)
+            bot = sorted([d for d in digs if d[2] >= mid], key=lambda d: d[0].x0)
+            try:
+                num = int("".join(d[1][5:] for d in top)) if top else None
+                den = int("".join(d[1][5:] for d in bot)) if bot else None
+            except ValueError:
+                num = den = None
+            if num and den and den in (1, 2, 4, 8, 16, 32) and 1 <= num <= 32:
+                hd.time = (num, den)
+            else:
+                hd.notes.append("time signature digits not understood")
+    hd.end_x += 0.2 * u
+    return hd
+
+
+# ---------------------------------------------------------------------------
+def _fill_holes_info(nl: np.ndarray, x_from: int, y0: int, y1: int, x1: int):
+    """Return list of (hole_cx, hole_cy, hole_w, hole_h, bbox) for holes inside the window."""
+    win = nl[y0:y1, x_from:x1]
+    cnts, hier = cv2.findContours(win, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    if hier is None:
+        return out
+    for k, c in enumerate(cnts):
+        if hier[0][k][3] < 0:   # outer contour
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        out.append((x_from + x + w / 2, y0 + y + h / 2, w, h, cv2.contourArea(c), c + np.array([[x_from, y0]])))
+    return out
+
+
+def _vertical_run(nl: np.ndarray, x: int, y_lo: int, y_hi: int, gap: int = 1) -> tuple[int, int] | None:
+    """Longest vertical ink run in column x that intersects [y_lo, y_hi]; blank gaps of up to
+    `gap` rows (JPEG / thin-stem dropouts) are bridged."""
+    H = nl.shape[0]
+    ys = np.flatnonzero(nl[:, x] > 0)
+    if len(ys) == 0:
+        return None
+    y_lo = max(0, y_lo)
+    y_hi = min(H - 1, y_hi)
+    splits = np.flatnonzero(np.diff(ys) > gap + 1) + 1
+    best = None
+    for seg in np.split(ys, splits):
+        a, b = int(seg[0]), int(seg[-1])
+        if b < y_lo or a > y_hi:
+            continue
+        if best is None or (b - a) > (best[1] - best[0]):
+            best = (a, b)
+    return best
+
+
+def _find_stem(nl: np.ndarray, cx: float, cy: float, u: float):
+    """Search both sides of a head centre for a stem column; return (x, ytop, ybottom) or None."""
+    best = None
+    for sign in (1, -1):
+        for off in np.arange(0.3, 0.95, 1.0 / u):
+            x = int(round(cx + sign * off * u))
+            if x < 0 or x >= nl.shape[1]:
+                continue
+            run = _vertical_run(nl, x, int(cy - 0.45 * u), int(cy + 0.45 * u), gap=max(1, int(0.25 * u)))
+            if run and (run[1] - run[0]) >= 2.2 * u:
+                length = run[1] - run[0]
+                if best is None or length > best[3] + 1:
+                    best = (x, run[0], run[1], length)
+    if best is None:
+        return None
+    return (float(best[0]), float(best[1]), float(best[2]))
+
+
+def _count_runs(col: np.ndarray, min_len: int) -> int:
+    if len(col) == 0:
+        return 0
+    d = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1)
+    return int(np.sum((ends - starts) >= min_len))
+
+
+def _beam_count(nl: np.ndarray, stem: tuple[float, float, float], up: bool, u: float) -> int:
+    xs, ya, yb = stem
+    H, W = nl.shape
+    if up:
+        wy0, wy1 = int(ya) - 1, int(ya + 1.7 * u)
+    else:
+        wy0, wy1 = int(yb - 1.7 * u), int(yb) + 1
+    wy0 = max(0, wy0)
+    wy1 = min(H, wy1)
+    best = 0
+    for side in (+1, -1):
+        for off in (0.4, 0.55, 0.7, 0.85):
+            x = int(round(xs + side * off * u))
+            if 0 <= x < W:
+                col = nl[wy0:wy1, x] > 0
+                best = max(best, _count_runs(col, max(3, int(0.2 * u))))
+    return min(best, 4)
+
+
+# ---------------------------------------------------------------------------
+def analyze_staff(
+    nz: Normalized,
+    ps: PageSymbols,
+    staff: Staff,
+    items: list[CC],
+    opened: np.ndarray,
+    skip_header_of: Header | None = None,
+) -> StaffAnalysis:
+    u = staff.unit
+    nl = ps.nl
+    H, W = nl.shape
+    warn: list[str] = []
+    header = analyze_header(ps, staff, items, opened)
+    content = [c for c in items if not c.used and c.x0 >= header.end_x - 0.4 * u]
+    hx = header.end_x
+
+    # --- classify symbol-like CCs: accidentals and rests
+    accs: list[CC] = []
+    rest_ccs: list[CC] = []
+    for c in content:
+        if c.w > 3.2 * u or c.h > 4.0 * u or c.w < 0.4 * u or c.h < 0.3 * u:
+            continue
+        lab, sc = classify_shape(cc_mask(ps, c), u, allowed=ACC_LABELS + REST_LABELS)
+        if lab and sc >= 0.5:
+            c.label, c.score = lab, sc
+            if lab in ACC_LABELS:
+                accs.append(c)
+            else:
+                rest_ccs.append(c)
+            c.used = True
+
+    # --- noteheads: filled = blobs of the opened image; hollow = ring-shaped holes
+    y_lo = int(max(0, staff.top - 5 * u))
+    y_hi = int(min(H, staff.bottom + 5 * u))
+    x_from = int(max(0, hx))
+    x_to = int(min(W, staff.x1 + 2))
+    heads: list[Head] = []
+    used_mask = np.zeros(nl.shape, dtype=bool)
+    for c in accs + rest_ccs:
+        pad_ = int(0.3 * u)
+        used_mask[max(0, c.y0 - pad_):c.y1 + pad_, max(0, c.x0 - pad_):c.x1 + pad_] = True
+
+    sub = opened[y_lo:y_hi, x_from:x_to].copy()
+    sub[used_mask[y_lo:y_hi, x_from:x_to]] = 0
+    n, lab_img, stats, cents = cv2.connectedComponentsWithStats(sub, connectivity=8)
+    head_area = 0.7 * 1.25 * u * u * 0.8
+    for k in range(1, n):
+        bx, by, bw_, bh_, area = stats[k]
+        if area < 0.35 * head_area or bw_ > 4.2 * u or bh_ > 7 * u:
+            continue
+        mask = lab_img[by:by + bh_, bx:bx + bw_] == k
+        pieces = _split_blob(mask, u)
+        for (px, py, pw, ph, pcx, pcy) in pieces:
+            cx = x_from + bx + pcx
+            cy = y_lo + by + pcy
+            if _horizontal_run(nl, cx, cy, u) > 2.7 * u:      # part of a beam, not a head
+                continue
+            if float(area) / (u * u) / max(1, len(pieces)) < 0.6:   # flag curl / fragment, not a head
+                continue
+            heads.append(Head(cx, cy, x_from + bx + px, y_lo + by + py, x_from + bx + px + pw, y_lo + by + py + ph, False,
+                              area=float(area) / (u * u) / max(1, len(pieces))))
+
+    # hollow heads (half/whole): ring around a small elliptical hole, detected on the ORIGINAL
+    # binary image (staff-line removal opens rings that touch lines). A hole cut in two by a staff
+    # line (head sitting on a line) is re-assembled from its two fragments.
+    bwimg = (nz.binary > 0).astype(np.uint8)
+    frags = []
+    for (hcx, hcy, hw, hh, harea, ki) in _fill_holes_info(bwimg, x_from, y_lo, y_hi, x_to):
+        if 0.3 * u <= hw <= 1.2 * u and 0.08 * u <= hh <= 1.15 * u and harea >= 0.04 * u * u:
+            frags.append([hcx, hcy, hw, hh, harea, [ki]])
+    frags.sort(key=lambda f: (f[0], f[1]))
+    merged_f = []
+    usedf = [False] * len(frags)
+    t_ = nz.thickness
+    for i, f in enumerate(frags):
+        if usedf[i]:
+            continue
+        usedf[i] = True
+        cur = f[:]
+        for j in range(i + 1, len(frags)):
+            g = frags[j]
+            if usedf[j]:
+                continue
+            top, bot = (cur, g) if cur[1] < g[1] else (g, cur)
+            gap = (bot[1] - bot[3] / 2) - (top[1] + top[3] / 2)
+            gy = ((top[1] + top[3] / 2) + (bot[1] - bot[3] / 2)) / 2
+            on_line = abs(((gy - staff.top) / staff.unit) - round((gy - staff.top) / staff.unit)) * staff.unit <= t_ + 1.5   # staff or ledger line grid
+            if on_line and (bot[1] + bot[3] / 2) - (top[1] - top[3] / 2) <= 1.2 * u and abs(cur[0] - g[0]) < 0.5 * u and -3 <= gap <= t_ + 1 and abs(cur[2] - g[2]) < 0.35 * u:
+                y0_ = top[1] - top[3] / 2
+                y1_ = bot[1] + bot[3] / 2
+                cur = [(cur[0] + g[0]) / 2, (y0_ + y1_) / 2, max(cur[2], g[2]), y1_ - y0_, cur[4] + g[4], cur[5] + g[5]]
+                usedf[j] = True
+        merged_f.append(cur)
+    for (hcx, hcy, hw, hh, harea, cnts_) in merged_f:
+        if not (0.5 * u <= hw <= 1.15 * u and 0.2 * u <= hh <= 1.15 * u) or not (0.16 * u * u <= harea <= 0.68 * u * u):
+            continue
+        icx, icy = int(hcx), int(hcy)
+        if used_mask[min(H - 1, icy), min(W - 1, icx)]:
+            continue
+        if not _ring_ok(bwimg, cnts_, hcx, hcy, hw, hh, u, nz.thickness):
+            if DEBUG_HOLES:
+                print("hole rejected", round(hcx), round(hcy), round(hw), round(hh), round(harea), "code", LAST_REJECT, "frags", len(cnts_))
+            continue
+        heads.append(Head(hcx - 0.6 * u, hcy - 0.5 * u, hcx - 0.6 * u, hcy - 0.5 * u, hcx + 0.6 * u, hcy + 0.5 * u, True))
+        heads[-1].cx, heads[-1].cy = hcx, hcy
+        heads[-1].kind = LAST_LABEL
+        heads[-1].outer_w = LAST_OUTER_W
+
+    # drop filled-head candidates that are clearly smaller than the typical head on this staff
+    # (thick beam fragments / flag curls that survived the opening)
+    areas = [h.area for h in heads if not h.hollow]
+    if len(areas) >= 3:
+        med = float(np.median(areas))
+        heads = [h for h in heads if h.hollow or h.area >= 0.85 * med]
+
+    # remove duplicate detections (a hollow head's thick parts might also open into a blob)
+    heads = _dedupe(heads, u)
+
+    # pitch positions
+    for h in heads:
+        p = (staff.bottom - h.cy) / (u / 2)
+        h.pos = int(round(p))
+        h.pos_err = abs(p - h.pos)
+
+    # --- reject text / logos: heads far from the staff need ledger lines, and must lie within
+    # ~4 ledger lines of it
+    heads = [h for h in heads if -8 <= h.pos <= 16]
+
+    # --- stems
+    for h in heads:
+        h.stem = _find_stem(nl, h.cx, h.cy, u)
+    # evidence for notes outside the staff: a ledger line (may vanish in low-res scans) or a stem
+    heads = [h for h in heads if h.stem is not None or _ledger_ok(bwimg, h, staff, u, nz.thickness)]
+    # hollow heads: a half note must have a stem; a whole note must be wide like a whole-note ring.
+    # (letters such as O, D, B, Q have counters shaped like a notehead interior)
+    heads = [h for h in heads if not h.hollow or (h.stem is not None if h.kind == "holeHalf" else h.stem is not None or h.outer_w >= 1.3 * u)]
+
+    # --- group heads into chords
+    chords = _group_chords(heads, u, nl)
+
+    # --- accidentals -> heads
+    for a in sorted(accs, key=lambda c: c.x0):
+        cands = []
+        for h in heads:
+            dx = h.x0 - a.x1
+            if -0.3 * u <= dx <= 3.8 * u:
+                ay = a.cy + (0.3 * u if a.label == "flat" else 0.0)
+                dy = abs(ay - h.cy)
+                if dy <= 0.8 * u:
+                    cands.append((dy + 0.15 * max(0.0, dx), h))
+        if cands:
+            cands.sort(key=lambda t: t[0])
+            cands[0][1].acc = a.label
+
+    # --- dots
+    small = [c for c in content if 0.15 * u <= c.w <= 0.7 * u and 0.15 * u <= c.h <= 0.7 * u and c.area >= 0.04 * u * u
+             and not c.used]
+    for ch in chords:
+        right = max(max(h.x1 for h in ch.heads), ch.stem[0] if ch.stem else 0)
+        for h in ch.heads:
+            cnt = 0
+            lastx = right
+            for _ in range(2):
+                found = None
+                for d in small:
+                    if d.used:
+                        continue
+                    if -0.1 * u <= d.x0 - lastx <= 1.3 * u and (-0.8 * u <= d.cy - h.cy <= 0.35 * u):
+                        if found is None or d.x0 < found.x0:
+                            found = d
+                if found is None:
+                    break
+                found.used = True
+                cnt += 1
+                lastx = found.x1
+            h.dots = cnt
+        ch.dots = max(h.dots for h in ch.heads)
+
+    # --- durations
+    for ch in chords:
+        hollow = sum(h.hollow for h in ch.heads) > len(ch.heads) / 2
+        if ch.stem is None:
+            base = 4.0 if hollow else 1.0
+            if not hollow:
+                ch.low_conf = True   # filled head without stem: unusual
+                base = 1.0
+        else:
+            xs, ya, yb = ch.stem
+            mean_cy = float(np.mean([h.cy for h in ch.heads]))
+            ch.up = mean_cy > (ya + yb) / 2
+            if hollow:
+                base = 2.0
+            else:
+                ch.beams = _beam_count(nl, ch.stem, ch.up, u)
+                base = {0: 1.0, 1: 0.5, 2: 0.25, 3: 0.125, 4: 0.0625}[ch.beams]
+        ch.duration = base * {0: 1.0, 1: 1.5, 2: 1.75}.get(ch.dots, 1.75)
+
+    # --- rests
+    rests: list[RestEv] = []
+    for c in rest_ccs:
+        lab = c.label
+        if lab in ("rest1", "rest2"):
+            lab = "rest1" if (c.cy - staff.top) < 1.5 * u else "rest2"
+        dur = {"rest1": 4.0, "rest2": 2.0, "rest4": 1.0, "rest8": 0.5, "rest16": 0.25}[lab]
+        dots = 0
+        lastx = c.x1
+        for d in small:
+            if d.used:
+                continue
+            if -0.1 * u <= d.x0 - lastx <= 1.0 * u and abs(d.cy - c.cy) <= 1.2 * u:
+                d.used = True
+                dots += 1
+                lastx = d.x1
+        dur *= {0: 1.0, 1: 1.5, 2: 1.75}.get(dots, 1.75)
+        rests.append(RestEv(lab, (c.x0 + c.x1) / 2, c.x0, c.x1, c.y0, c.y1, dots, dur))
+
+    # --- barlines
+    barlines = _find_barlines(nl, staff, hx, heads, u)
+
+    ana = StaffAnalysis(staff, header, sorted(chords, key=lambda c: c.x), rests, barlines, warn)
+    # chord x / extents
+    for ch in ana.chords:
+        ch.x0 = min(h.x0 for h in ch.heads)
+        ch.x1 = max(h.x1 for h in ch.heads)
+    return ana
+
+
+# ---------------------------------------------------------------------------
+def _ledger_ok(bw: np.ndarray, h: Head, staff: Staff, u: float, t: float) -> bool:
+    """Notes above/below the staff must sit on or above a ledger line (a short thin horizontal
+    line through/adjacent to the head). Coloured letter names, logos and footers have none."""
+    if -1 <= h.pos <= 9:
+        return True
+    # ledger line closest to the staff (first one beyond the staff)
+    y = staff.top - u if h.pos >= 10 else staff.bottom + u
+    H, W = bw.shape
+    yi = int(round(y))
+    x0 = int(round(h.cx - 1.0 * u))
+    x1 = int(round(h.cx + 1.0 * u))
+    best = 0
+    for dy in range(-2, 3):
+        yy = yi + dy
+        if 0 <= yy < H:
+            row = bw[yy, max(0, x0):min(W, x1)] > 0
+            best = max(best, int(row.sum()))
+    return best >= 1.6 * u
+
+
+def _horizontal_run(nl: np.ndarray, cx: float, cy: float, u: float) -> int:
+    """Longest horizontal ink run through the rows around (cx, cy) that contains cx."""
+    H, W = nl.shape
+    best = 0
+    for dy in (-2, 0, 2):
+        y = int(round(cy)) + dy
+        if not 0 <= y < H:
+            continue
+        row = nl[y] > 0
+        x = int(round(cx))
+        if not row[x]:
+            continue
+        a = x
+        while a > 0 and row[a - 1]:
+            a -= 1
+        b = x
+        while b < W - 1 and row[b + 1]:
+            b += 1
+        best = max(best, b - a + 1)
+    return best
+
+
+def _split_blob(mask: np.ndarray, u: float):
+    """Split an opened-image blob into noteheads. Returns list of (x,y,w,h,cx,cy) in blob coords."""
+    h, w = mask.shape
+
+    def one(m, ox, oy):
+        ys, xs = np.nonzero(m)
+        if len(xs) == 0:
+            return []
+        return [(ox + xs.min(), oy + ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1,
+                 ox + xs.mean() + 0.5, oy + ys.mean() + 0.5)]
+
+    if w > 1.95 * u and h > 1.1 * u:
+        # two heads side by side (a second, offset horizontally)
+        res = []
+        mid = w // 2
+        for (x0, x1) in ((0, mid), (mid, w)):
+            sub = mask[:, x0:x1]
+            res += _split_vert(sub, x0, u)
+        return res
+    if w > 2.4 * u:   # a beam fragment or something stretched: not a notehead
+        return []
+    return _split_vert(mask, 0, u)
+
+
+def _split_vert(mask: np.ndarray, ox: int, u: float):
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return []
+    if h <= 1.45 * u:
+        return [(ox + xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1,
+                 ox + xs.mean() + 0.5, ys.mean() + 0.5)]
+    n = max(2, int(round(h / (0.95 * u))))
+    out = []
+    ys0 = ys.min()
+    step = h / n
+    for k in range(n):
+        a = int(round(ys0 + k * step))
+        b = int(round(ys0 + (k + 1) * step))
+        m = mask[a:b]
+        yy, xx = np.nonzero(m)
+        if len(xx) == 0:
+            continue
+        out.append((ox + xx.min(), a + yy.min(), xx.max() - xx.min() + 1, yy.max() - yy.min() + 1,
+                    ox + xx.mean() + 0.5, a + yy.mean() + 0.5))
+    return out
+
+
+LAST_REJECT = 0
+LAST_LABEL = ""
+LAST_OUTER_W = 0.0
+DEBUG_HOLES = False
+
+
+def _rej(code: int) -> bool:
+    global LAST_REJECT
+    LAST_REJECT = code
+    return False
+
+
+def _ring_ok(bw: np.ndarray, contours, hcx, hcy, hw, hh, u, t) -> bool:
+    """True if ink surrounds the hole on (almost) all sides, like the ring of a hollow notehead."""
+    H, W = bw.shape
+    pad = int(0.5 * u)
+    x0 = max(0, int(hcx - hw / 2) - pad)
+    y0 = max(0, int(hcy - hh / 2) - pad)
+    x1 = min(W, int(hcx + hw / 2) + pad + 1)
+    y1 = min(H, int(hcy + hh / 2) + pad + 1)
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cs = [(c - np.array([[x0, y0]])).astype(np.int32) for c in contours]
+    cv2.fillPoly(mask, cs, 1)
+    if len(cs) > 1:   # hole cut in two by a staff line: bridge the gap
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((int(t) + 4, 1), np.uint8))
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return _rej(1)
+    merged = len(cs) > 1
+    lab, sc = classify_shape(mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1] > 0, u, allowed=("holeHalf", "holeWhole"))
+    global LAST_LABEL
+    LAST_LABEL = lab or ""
+    if lab is None or sc < (0.45 if merged else 0.5):
+        return _rej(2)
+    # the interior of a notehead is an ellipse; "holes" that are really a staff space enclosed
+    # by a stem and a barline/rest are rectangles (ellipse-fit ratio ~0.75, solidity 1.0)
+    cnt, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnt:
+        return _rej(3)
+    c = max(cnt, key=cv2.contourArea)
+    if len(c) < 5:
+        return _rej(4)
+    bx_, by_, bw_, bh_ = cv2.boundingRect(c)
+    fill = cv2.contourArea(c) / float(max(1, bw_ * bh_))      # ellipses <= ~0.8, rectangles ~0.95+
+    hull = cv2.contourArea(cv2.convexHull(c))
+    sol = cv2.contourArea(c) / hull if hull > 0 else 0
+    if fill > (0.98 if merged else 0.9) or sol < (0.8 if merged else 0.85):
+        return _rej(5)
+    # an elliptical interior touches its leftmost/rightmost column on only a few rows; the space
+    # between a stem and an accidental/rest has a straight vertical wall
+    rows_ = [np.flatnonzero(r) for r in mask[ys.min():ys.max() + 1] if r.any()]
+    lefts = np.array([r[0] for r in rows_]); rights = np.array([r[-1] for r in rows_])
+    if np.mean(lefts == lefts.min()) > 0.6 or np.mean(rights == rights.max()) > 0.6:
+        return _rej(6)
+    r = max(2, int(0.2 * u))
+    dil = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    band = (dil > 0) & (mask == 0)
+    if band.sum() == 0:
+        return _rej(7)
+    global LAST_OUTER_W
+    ring = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(0.4 * u) + 1,) * 2))
+    inkr = (ring > 0) & (bw[y0:y1, x0:x1] > 0)
+    cols = np.flatnonzero(inkr.any(axis=0))
+    LAST_OUTER_W = float(cols[-1] - cols[0] + 1) if len(cols) else 0.0
+    return float(bw[y0:y1, x0:x1][band].mean()) >= 0.72
+
+
+def _dedupe(heads: list[Head], u: float) -> list[Head]:
+    heads = sorted(heads, key=lambda h: (not h.hollow, h.cx))
+    out: list[Head] = []
+    for h in heads:
+        dup = False
+        for o in out:
+            if abs(o.cx - h.cx) < 0.7 * u and abs(o.cy - h.cy) < 0.6 * u:
+                dup = True
+                break
+        if not dup:
+            out.append(h)
+    return out
+
+
+def _group_chords(heads: list[Head], u: float, nl: np.ndarray) -> list[Chord]:
+    chords: list[Chord] = []
+    pending = sorted(heads, key=lambda h: h.cx)
+    used = [False] * len(pending)
+    for i, h in enumerate(pending):
+        if used[i]:
+            continue
+        grp = [h]
+        used[i] = True
+        for j in range(i + 1, len(pending)):
+            if used[j]:
+                continue
+            o = pending[j]
+            if h.stem and o.stem:
+                same = abs(h.stem[0] - o.stem[0]) < 0.45 * u and not (h.stem[2] < o.stem[1] or o.stem[2] < h.stem[1])
+            elif not h.stem and not o.stem:
+                same = abs(h.cx - o.cx) < 1.6 * u
+            else:
+                same = False
+            if same:
+                grp.append(o)
+                used[j] = True
+        stem = None
+        if h.stem:
+            stems = [g.stem for g in grp if g.stem]
+            stem = (float(np.mean([s[0] for s in stems])), min(s[1] for s in stems), max(s[2] for s in stems))
+        chords.append(Chord(sorted(grp, key=lambda g: g.cy), stem, x=float(np.mean([g.cx for g in grp]))))
+    return chords
+
+
+def _find_barlines(nl: np.ndarray, staff: Staff, hx: float, heads: list[Head], u: float) -> list[float]:
+    y0 = int(round(staff.top))
+    y1 = int(round(staff.bottom)) + 1
+    band = nl[y0:y1, :] > 0
+    cov = band.mean(axis=0)
+    cols = cov >= 0.96
+    cols[: int(max(0, hx - 0.3 * u))] = False
+    cols[int(staff.x1 + 3):] = False
+    xs = np.flatnonzero(cols)
+    runs = []
+    if len(xs):
+        start = prev = xs[0]
+        for x in xs[1:]:
+            if x - prev > 1:
+                runs.append((start, prev))
+                start = x
+            prev = x
+        runs.append((start, prev))
+    out = []
+    for a, b in runs:
+        if (b - a + 1) > 1.4 * u:
+            continue
+        bad = False
+        for h in heads:
+            if h.x0 - 0.35 * u < b and h.x1 + 0.35 * u > a:
+                bad = True
+                break
+        if bad:
+            continue
+        out.append(((a + b) / 2.0, a, b))
+    # merge double / final barlines (thin+thick) into one boundary
+    merged: list[float] = []
+    last_b = None
+    for x, a, b in out:
+        if last_b is not None and a - last_b < 0.9 * u:
+            merged[-1] = (merged[-1] + x) / 2
+        else:
+            merged.append(x)
+        last_b = b
+    return merged

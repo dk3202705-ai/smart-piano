@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"/></part-list>
+<part id="P1">
+ <measure number="1">
+  <attributes><divisions>2</divisions><key><fifths>1</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+  <direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>90</per-minute></metronome></direction-type><sound tempo="90"/></direction>
+  <direction><direction-type><dynamics><f/></dynamics></direction-type></direction>
+  <note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>6</duration><tie type="start"/><staff>1</staff></note>
+  <note><chord/><pitch><step>A</step><octave>4</octave></pitch><duration>6</duration><staff>1</staff></note>
+  <backup><duration>6</duration></backup>
+  <note><pitch><step>G</step><octave>2</octave></pitch><duration>6</duration><staff>2</staff></note>
+ </measure>
+ <measure number="2">
+  <note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>4</duration><tie type="stop"/><staff>1</staff></note>
+  <note><grace/><pitch><step>C</step><octave>5</octave></pitch><staff>1</staff></note>
+  <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><staff>1</staff></note>
+ </measure>
+</part></score-partwise>

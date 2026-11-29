@@ -1,0 +1,9 @@
+# Render Blueprint: one free Docker web service (frontend + API in one container).
+services:
+  - type: web
+    name: smart-piano
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
