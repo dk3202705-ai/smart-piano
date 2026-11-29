@@ -113,12 +113,31 @@ by note (pitch, start, duration).
 | Rotation ±1°, JPEG q60, 0.6× scale, noise | stays at 100% on simple pieces; the dense rhythm piece drops to 83% below ~9 px staff spacing |
 | Song sheet with title, tempo mark, chord symbols, lyrics and block chords (8 bars, 2 systems) | 100% at full size; 96% at half size; 92% at 0.4× (staff spacing ~6 px); below that the recognizer refuses instead of guessing |
 | A small real-world JPEG (beginner C-major scale with coloured letter names) | 30/30 notes, correct pitches and durations |
+| **Mid-staff clef changes** (treble <-> bass in both hands) | 100% pitch/onset/duration on the test piece |
+| **Eighth-note triplets**, with and without the printed "3" (beamed groups of three) | 95% (quarter-note triplets fail, see below) |
+| **8va** brackets (label "8" + dotted line) | 100% on the test piece |
+| Fingering digits, long slurs, staccato, accents, dynamics (`f`, `p`) and tempo text around the notes | 100% (none of them becomes a note) |
+| All of the above together (vintage-arpeggio look-alike, 4 bars) | 97% pitch/onset/duration; unchanged at ±1° rotation and JPEG q70 |
+
+Triplets are not recognised from the "3" sign (it looks like a fingering digit): a beamed group of exactly three
+eighths is read as a triplet only when that is the one reading that makes the bar add up to the time signature;
+the result is announced as a warning.
 
 **Not supported / not read by the built-in recognizer:** handwriting, phone photos with shadows, scans below ~150 dpi,
-clefs other than treble/bass, ties (re-attacked), slurs, ornaments, dynamics, tuplets, grace notes, repeats, 32nd
-notes, multiple voices on one staff, tempo text (always 120 BPM, use the speed control). Warnings in the UI list
-what was skipped or looks inconsistent (e.g. measures whose durations do not add up). Pages without staves, blank
-pages, text pages and photos are rejected with an error rather than guessed at. Images with staff lines closer than ~3.5 px, or where large parts of the music cannot be read (missing staves, unreadable clefs at low resolution, measures that do not add up), are refused with an explanation.
+C clefs, 15ma/15mb brackets (reported with a warning, notes keep their written pitch), 8vb (implemented by symmetry,
+not verified), quarter-note and other unbeamed tuplets, ties (re-attacked), slur/tie meaning, ornaments, grace notes,
+repeats, 32nd notes, multiple voices on one staff, tempo text (always 120 BPM, use the speed control). Warnings in the
+UI list what was skipped or looks inconsistent (e.g. measures whose durations do not add up). Pages without staves,
+blank pages, text pages and photos are rejected with an error rather than guessed at. Also refused, with an
+explanation: staff lines closer than ~3.5 px; staves that touch each other (ruled staff paper / graphics);
+results where more than half of the measures do not add up (now already with 2 measures); results where most staves
+have no readable clef; pages where staves could not be found.
+
+**A real, difficult page (a scanned 1800s arpeggio exercise: clef changes, triplets, 8va, fingerings, slurs):**
+it is now read instead of refused, but the transcription is **incomplete** (about 340 of an estimated 550 notes;
+the third note of some triplet groups, notes touching the oversized "3" numerals and some duplicate heads are wrong,
+and about a quarter of the measures do not add up). The app shows a warning saying so. Use Audiveris, or retype
+such a piece, if you need it complete.
 
 Audiveris is the more capable engine but was **not run** during development (no Java on the dev machine).
 

@@ -38,7 +38,8 @@ class _Measure:
     y0: float
     y1: float
     events: list = field(default_factory=list)   # per staff: list of chords/rests
-    clefs: list = field(default_factory=list)
+    clefs: list = field(default_factory=list)          # clef at the START of the measure, per staff
+    clef_ev: list = field(default_factory=list)        # per staff: [(x, clef)] changes inside the measure
     fifths: int = 0
     time: tuple[int, int] | None = None   # time signature printed at the start of this measure
 
@@ -76,6 +77,14 @@ class BuiltinOpenCvEngine(OmrEngine):
                 warnings.append(f"Page {pi + 1}: no staves found; skipped.")
                 continue
             angles.append(nz.angle)
+            gaps = [(b.top - a.bottom) / a.unit for a, b in zip(staves, staves[1:])]
+            if gaps and min(gaps) < 1.8:
+                raise UnsupportedSheetError(
+                    "The staves touch each other: there is no gap between the staff-line groups "
+                    f"(smallest gap {min(gaps):.1f} staff spaces; real scores leave at least ~3). This looks like "
+                    "ruled staff paper or a graphic, not a score the recognizer can read reliably.",
+                    f"staff gap {min(gaps):.2f} u",
+                )
             missed = leftover_staff_line_runs(nz, staves)
             if missed >= 3:
                 raise RecognitionFailedError(
@@ -105,6 +114,15 @@ class BuiltinOpenCvEngine(OmrEngine):
                 raise first_error
             raise UnsupportedSheetError("No staves were found in this document.")
 
+        n_staves = max(1, stats["staves"])
+        no_clef = sum(1 for w in warnings if "clef not recognised" in w)
+        if n_staves >= 3 and no_clef / n_staves > 0.5:
+            raise RecognitionFailedError(
+                f"No clef could be read on {no_clef} of {n_staves} staves, so the pitches cannot be trusted. "
+                "Every system of a real score starts with a clef; this looks like staff paper, a graphic, or a scan "
+                "that is too poor to read.",
+                f"{no_clef}/{n_staves} staves without a recognised clef",
+            )
         progress("Building timeline", 0.93)
         if low_res and any("clef not recognised" in w for w in warnings):
             raise RecognitionFailedError(
@@ -136,6 +154,11 @@ class BuiltinOpenCvEngine(OmrEngine):
                 clef = "G" if a.staff.pos_in_system == 0 and len(system) <= 2 else "F" if a.staff.pos_in_system == 1 else "G"
                 warnings.append(f"Page {page + 1}: clef not recognised on a staff; assumed {'treble' if clef == 'G' else 'bass'}.")
             clefs.append(clef)
+        for an in analyses:                     # staff-level notices (e.g. an unsupported 15ma bracket)
+            for w in an.warnings:
+                note = f"Page {page + 1}: {w}"
+                if note not in warnings:
+                    warnings.append(note)
         fifths_votes = [a.header.fifths for a in analyses]
         fifths = Counter(fifths_votes).most_common(1)[0][0]
         if len(set(fifths_votes)) > 1:
@@ -158,7 +181,17 @@ class BuiltinOpenCvEngine(OmrEngine):
         y0 = system[0].top - 2.2 * u
         y1 = system[-1].bottom + 2.2 * u
         for k, (a, b) in enumerate(zip(starts, ends)):
-            m = _Measure(page, a, b, nz, analyses, y0, y1, clefs=clefs, fifths=fifths,
+            # clef in force at the start of this measure (changes are carried from earlier measures)
+            start_clefs = []
+            inside = []
+            for si, an in enumerate(analyses):
+                cur = clefs[si]
+                for cx, cl in an.clef_changes:
+                    if cx < a:
+                        cur = cl
+                start_clefs.append(cur)
+                inside.append([(cx, cl) for cx, cl in an.clef_changes if a <= cx < b])
+            m = _Measure(page, a, b, nz, analyses, y0, y1, clefs=start_clefs, clef_ev=inside, fifths=fifths,
                          time=time if k == 0 else None)
             for an in analyses:
                 evs = [c for c in an.chords if a <= c.x < b] + [r for r in an.rests if a <= r.x < b]
@@ -166,6 +199,36 @@ class BuiltinOpenCvEngine(OmrEngine):
                 m.events.append(evs)
             out.append(m)
         return out
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _repair_triplets(m, si, evs, nominal, index, warnings) -> None:
+        """Interpret beamed groups of three eighths as triplets (duration x 2/3) ONLY if that is the one
+        combination that makes the staff add up to the time signature. Evidence = arithmetic, not the '3'
+        digit (that digit is often printed only on the first group and looks like a fingering number)."""
+        if not evs:
+            return
+        total = sum(e.duration for e in evs)
+        if abs(total - nominal) < 0.03:
+            return
+        ids = {id(e) for e in evs}
+        groups = [g for g in m.staves[si].tgroups if all(id(c) in ids for c in g)]
+        if not groups or len(groups) > 8:
+            return
+        best = None
+        for mask in range(1, 1 << len(groups)):
+            chosen = [groups[i] for i in range(len(groups)) if mask >> i & 1]
+            t = total - sum(c.duration for g in chosen for c in g) / 3.0      # each chord 1/3 shorter
+            if abs(t - nominal) < 0.03 and (best is None or len(chosen) > len(best)):
+                best = chosen
+        if best:
+            for g in best:
+                for c in g:
+                    c.duration *= 2.0 / 3.0
+            warnings.append(
+                f"Measure {index}: {len(best)} group(s) of three beamed eighth notes were read as triplets "
+                "(the bar only adds up that way; the '3' sign itself is not read)."
+            )
 
     # ------------------------------------------------------------------
     def _build_result(self, measures: list[_Measure], warnings: list[str], stats: dict, page_count: int):
@@ -204,6 +267,7 @@ class BuiltinOpenCvEngine(OmrEngine):
         time_sigs: list[tuple[float, int, int]] = [(0.0, ts0[0], ts0[1])]
         beat = 0.0
         n_mismatch = 0
+        n_huge = 0
         n_uncertain = 0
         n_rests = 0
         for mi, m in enumerate(measures):
@@ -211,6 +275,9 @@ class BuiltinOpenCvEngine(OmrEngine):
             if m.time and mi > 0 and m.time != time_sigs[-1][1:]:
                 time_sigs.append((beat, m.time[0], m.time[1]))
                 nominal = m.time[0] * 4.0 / m.time[1]
+            # eighth-note triplets: scale beamed groups of three by 2/3 only when the bar adds up that way
+            for si, evs in enumerate(m.events):
+                self._repair_triplets(m, si, evs, nominal, index, warnings)
             sums = staff_sums(m)
             matched = any(abs(s - nominal) < 0.03 for s in sums)
             # whole-measure rests
@@ -229,6 +296,8 @@ class BuiltinOpenCvEngine(OmrEngine):
                 mlen = max(sums)
             if sums and not matched:
                 n_mismatch += 1
+                if max(sums) >= 2.0 * nominal:
+                    n_huge += 1
                 warnings.append(
                     f"Measure {index} (page {m.page + 1}): note values add up to {max(sums):g} beats, "
                     f"expected {nominal:g}; rhythm there may be wrong."
@@ -253,13 +322,20 @@ class BuiltinOpenCvEngine(OmrEngine):
                             n_rests += 1
                             continue
                         for h in e.heads:
-                            d = CLEF_BASE[clef] + h.pos
+                            hclef = clef
+                            for cx, cl in m.clef_ev[si]:
+                                if cx <= h.cx:
+                                    hclef = cl
+                            d = CLEF_BASE[hclef] + h.pos
                             if h.acc:
                                 alter = {"sharp": 1, "flat": -1, "natural": 0}[h.acc]
                                 acc_state[d] = alter
                             else:
                                 alter = acc_state.get(d, key.get(d % 7, 0))
                             midi = diatonic_to_midi(d, alter)
+                            for ox0, ox1, osh in m.staves[si].ottava:
+                                if ox0 <= h.cx <= ox1:
+                                    midi += osh
                             if not 0 <= midi <= 127:
                                 continue
                             if h.pos_err > 0.3 or e.low_conf:
@@ -284,13 +360,19 @@ class BuiltinOpenCvEngine(OmrEngine):
                 "uneven. Try a larger / cleaner scan, or install Audiveris.",
                 f"{n_empty}/{len(cells)} empty staff measures",
             )
-        if len(measures) >= 4 and n_mismatch / len(measures) > 0.5:
+        # (a bar that holds twice its nominal length usually means its barlines were not found)
+        if len(measures) >= 2 and (n_mismatch / len(measures) > 0.5 or n_huge * 2 > len(measures)):
             raise RecognitionFailedError(
                 f"The result is not reliable: in {n_mismatch} of {len(measures)} measures the note values do not add up "
                 "to the time signature. This usually means the image is too small or blurry, or the music uses notation "
                 "the built-in recognizer cannot read. Try a larger / cleaner scan or install Audiveris.",
                 f"{n_mismatch}/{len(measures)} measures inconsistent",
             )
+        if len(measures) >= 3 and n_mismatch / len(measures) >= 0.2:
+            warnings.insert(0, (
+                f"{n_mismatch} of {len(measures)} measures do not add up to the time signature: notes are missing or "
+                "mis-timed there, so treat this transcription as INCOMPLETE and check it against the score."
+            ))
         if n_uncertain:
             warnings.append(f"{n_uncertain} note(s) had uncertain pitch or stem detection.")
         warnings.append("Tempo markings are not read; playback uses 120 BPM (change speed in the player).")

@@ -44,6 +44,7 @@ class Head:
     area: float = 0.0                   # opened-blob area in staff-space^2
     kind: str = ""                      # hollow heads: holeHalf | holeWhole
     outer_w: float = 0.0
+    raw_stem: tuple[float, float, float] | None = None   # stem before the barline-lookalike check
 
 
 @dataclass
@@ -80,6 +81,12 @@ class StaffAnalysis:
     rests: list[RestEv]
     barlines: list[float]
     warnings: list[str] = field(default_factory=list)
+    # mid-staff (cue-size) clef changes: (x of the clef, "G" | "F"), sorted by x
+    clef_changes: list[tuple[float, str]] = field(default_factory=list)
+    # 8va/8vb/15ma brackets: (x0, x1, semitone shift)
+    ottava: list[tuple[float, float, int]] = field(default_factory=list)
+    # candidate beamed groups of exactly three eighth/16th chords (possible triplets)
+    tgroups: list[list["Chord"]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +129,19 @@ def _has_notehead_hole(mask: np.ndarray, u: float) -> bool:
     return any(hier[0][i][3] >= 0 and cv2.contourArea(c) >= 0.3 * u * u for i, c in enumerate(cnts))
 
 
+def _has_straight_stem(ps: PageSymbols, cc: CC, u: float) -> bool:
+    """A note (head + stem) contains a long, perfectly straight vertical line; a clef does not."""
+    m = cc_mask(ps, cc)
+    best = 0
+    for col in m.T:
+        d = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+        a, b = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        if len(a):
+            best = max(best, int((b - a).max()))
+    return best >= 2.6 * u and cc.w <= 1.9 * u        # narrow + tall straight line = stemmed note
+
+
+
 def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.ndarray | None = None) -> Header:
     u = staff.unit
     hd = Header(end_x=staff.x0)
@@ -154,8 +174,13 @@ def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.nd
     um = np.zeros((uy1 - uy0, ux1 - ux0), bool)
     for c in group:
         um[c.y0 - uy0:c.y1 - uy0, c.x0 - ux0:c.x1 - ux0] |= cc_mask(ps, c)
-    lab, sc = classify_shape(um, u, allowed=("clefG", "clefF"))
-    if lab and sc >= 0.3 and cc.x0 < staff.x0 + 5 * u and ((lab == "clefG") == ((uy1 - uy0) >= 4.8 * u)):
+    # clefs are usually staff-sized; some graphics draw them much larger (or smaller): try several scales
+    lab, sc, sc_best = None, 0.0, 1.0
+    for q in (1.0, 1.25, 1.55, 1.9, 2.4, 0.85):
+        l_, s_ = classify_shape(um, u * q, allowed=("clefG", "clefF"))
+        if l_ and s_ > sc:
+            lab, sc, sc_best = l_, s_, q
+    if lab and sc >= 0.3 and cc.x0 < staff.x0 + 5 * u and ((lab == "clefG") == ((uy1 - uy0) >= 4.8 * u * min(1.0, sc_best))):
         hd.clef = "G" if lab == "clefG" else "F"
         hd.clef_score = sc
         cc.used = True
@@ -167,6 +192,16 @@ def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.nd
             i += 1
     else:
         hd.notes.append("clef not recognised")
+        # A big symbol right at the start of the staff that is not a note (no clef template matched, e.g. an
+        # unusual / oversized clef): never let its curls and bowls be read as noteheads.
+        if cc.x0 < staff.x0 + 3.5 * u and (uy1 - uy0) >= 2.6 * u and 1.0 * u <= (ux1 - ux0) <= 5.5 * u and cc.area >= 1.5 * u * u \
+                and not _has_straight_stem(ps, cc, u):
+            for g in group:
+                g.used = True
+            hd.end_x = max(hd.end_x, ux1)
+            i += 1
+            while i < len(items) and items[i].used:
+                i += 1
     clef = hd.clef or ("G" if staff.pos_in_system == 0 else "F")
     # key signature
     kind = None
@@ -338,7 +373,16 @@ def _count_runs(col: np.ndarray, min_len: int) -> int:
     return int(np.sum((ends - starts) >= min_len))
 
 
+def _col_runs(col: np.ndarray, min_len: int) -> list[tuple[int, int]]:
+    d = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1)
+    return [(int(a), int(b)) for a, b in zip(starts, ends) if b - a >= min_len]
+
+
 def _beam_count(nl: np.ndarray, stem: tuple[float, float, float], up: bool, u: float) -> int:
+    """Number of beams/flags at the free end of a stem. Beams and flags START at the stem end and follow each
+    other closely; a slur arc or a fingering digit that merely passes near the stem does not (it is ignored)."""
     xs, ya, yb = stem
     H, W = nl.shape
     if up:
@@ -347,14 +391,197 @@ def _beam_count(nl: np.ndarray, stem: tuple[float, float, float], up: bool, u: f
         wy0, wy1 = int(yb - 1.7 * u), int(yb) + 1
     wy0 = max(0, wy0)
     wy1 = min(H, wy1)
+    min_len = max(3, int(0.2 * u))
     best = 0
     for side in (+1, -1):
         for off in (0.4, 0.55, 0.7, 0.85):
             x = int(round(xs + side * off * u))
-            if 0 <= x < W:
-                col = nl[wy0:wy1, x] > 0
-                best = max(best, _count_runs(col, max(3, int(0.2 * u))))
+            if not 0 <= x < W:
+                continue
+            runs = [(wy0 + a, wy0 + b) for a, b in _col_runs(nl[wy0:wy1, x] > 0, min_len)]
+            if not runs:
+                continue
+            count = 0
+            lead = 0.55 * u
+
+            def ok_run(a_: int, b_: int, first: bool, limit: float) -> bool:
+                if limit <= (0.55 if first else 0.8) * u + 1e-6:
+                    return True
+                # flag curls reach this column only with their upper/outer part: accept a run that is farther
+                # from the stem end if it is SHORT and exists on the RIGHT side only (a slur crossing the stem
+                # has ink on both sides; slur arcs and beams run on for several staff spaces)
+                if side != +1 or not first:
+                    return False
+                mid = (a_ + b_) // 2
+                row = nl[mid] > 0
+                e = x
+                while e + 1 < W and (row[e + 1] or (e + 2 < W and row[e + 2])):
+                    e += 1
+                short = (e - x) <= 1.5 * u         # flag curls are short; slur arcs and beams run on
+                xl = int(round(xs - off * u))
+                left_free = not (0 <= xl < W and nl[a_:b_ + 1, xl].any())
+                thick = (b_ - a_ + 1) >= 0.32 * u    # flag strokes are heavy; slurs are hairlines (~0.2 u)
+                return short and left_free and thick and limit <= 1.5 * u
+            if up:
+                runs.sort()
+                edge = ya
+                for a_, b_ in runs:
+                    if ok_run(a_, b_, count == 0, a_ - edge) and a_ - edge <= 1.5 * u:
+                        count += 1
+                        edge = b_
+                    else:
+                        break
+            else:
+                runs.sort(key=lambda r: -r[1])
+                edge = yb
+                for a_, b_ in runs:
+                    if ok_run(a_, b_, count == 0, edge - b_) and edge - b_ <= 1.5 * u:
+                        count += 1
+                        edge = a_
+                    else:
+                        break
+            best = max(best, count)
     return min(best, 4)
+
+
+# ---------------------------------------------------------------------------
+def _holes(mask: np.ndarray, min_area: float) -> int:
+    m = np.pad(mask.astype(np.uint8), 1)
+    cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return 0
+    return sum(1 for i, c in enumerate(cnts) if hier[0][i][3] >= 0 and cv2.contourArea(c) >= min_area)
+
+
+def _find_ottava(ps: PageSymbols, staff: Staff, u: float, warn: list[str]) -> list[tuple[float, float, int]]:
+    """8va / 8vb brackets: a label ('8', possibly '8va') followed by a dotted/dashed horizontal line (usually
+    ending in a small vertical hook) above (sounds higher) or below (sounds lower) the staff.
+
+    Returns (x_start, x_end, semitone shift). Only brackets whose label is understood are returned; the label
+    glyph and the line are erased from the ink image so they cannot be read as notes or beams."""
+    nl = ps.nl
+    H, W = nl.shape
+    out: list[tuple[float, float, int]] = []
+    x_a, x_b = int(max(0, staff.x0)), int(min(W, staff.x1 + 2))
+    for place in ("above", "below"):
+        if place == "above":
+            y0, y1 = int(max(0, staff.top - 8 * u)), int(max(0, staff.top - 0.4 * u))
+        else:
+            y0, y1 = int(min(H, staff.bottom + 0.4 * u)), int(min(H, staff.bottom + 8 * u))
+        if y1 - y0 < 3 or x_b - x_a < 10:
+            continue
+        band = (nl[y0:y1, x_a:x_b] > 0).astype(np.uint8)
+        # join the dashes, then keep only thin, long horizontal segments
+        closed = cv2.morphologyEx(band, cv2.MORPH_CLOSE, np.ones((1, max(5, int(1.2 * u))), np.uint8))
+        longs = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((1, max(8, int(2.2 * u))), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(longs, connectivity=8)
+        for k in range(1, n):
+            sx, sy, sw, sh, _a = stats[k]
+            if sh > 0.3 * u or sw < 2.2 * u:
+                continue
+            seg = band[sy:sy + sh, sx:sx + sw]
+            cover = float(seg.any(axis=0).mean())          # solid lines ~1.0, dashed/dotted 0.2-0.8
+            if not 0.2 <= cover <= 0.9:
+                continue
+            seg_y = y0 + sy + sh / 2
+            x_start, x_end = x_a + sx, x_a + sx + sw
+            # label: glyphs just left of / at the start of the line
+            glyphs = [c for c in ps.ccs if x_start - 3.2 * u <= c.x0 <= x_start + 0.6 * u
+                      and 0.45 * u <= c.h <= 1.9 * u and c.w <= 4.0 * u and abs(c.cy - seg_y) <= 1.6 * u
+                      and not (c.y0 > staff.top - 0.2 * u and c.y1 < staff.bottom + 0.2 * u)]
+            glyphs.sort(key=lambda c: c.x0)
+            if not glyphs:
+                continue
+            g0 = glyphs[0]
+            holes = _holes(cc_mask(ps, g0), max(2.0, 0.012 * u * u))
+            shift = 0
+            if holes >= 2 and g0.w <= 2.2 * u:
+                shift = 12                                   # "8" (possibly followed by "va"/"vb")
+            if shift == 0:
+                # 15ma/15mb (a hole-less label), 'cresc. - - -' lines etc.: NOT applied. Say so.
+                warn.append("A dashed line with a label other than '8' was found near a staff and ignored "
+                            "(15ma/15mb are not supported: notes under such a bracket may be 2 octaves too low).")
+                continue
+            if place == "below":
+                shift = -shift
+            # hook at the end of the line is part of the bracket: erase everything thin around it
+            for g in glyphs:
+                if g.x0 < x_start + 0.6 * u:
+                    nl[g.y0:g.y1, g.x0:g.x1][cc_mask(ps, g)] = 0
+                    g.used = True
+            nl[y0 + sy - 1:y0 + sy + sh + 1, x_start:x_end] = 0
+            hx0, hx1 = int(x_end - 0.5 * u), int(min(W, x_end + 0.8 * u))
+            for c in ps.ccs:
+                if hx0 <= c.x0 <= hx1 and c.w <= 0.5 * u and 0.4 * u <= c.h <= 2.2 * u and abs(c.cy - seg_y) <= 1.6 * u \
+                        and not (c.y0 > staff.top - 0.2 * u and c.y1 < staff.bottom + 0.2 * u):
+                    nl[c.y0:c.y1, c.x0:c.x1][cc_mask(ps, c)] = 0
+                    c.used = True
+            out.append((float(glyphs[0].x0), float(x_end + 0.8 * u), shift))
+    # one bracket can be found as two overlapping line fragments: never apply a shift twice
+    merged: list[tuple[float, float, int]] = []
+    for x0, x1, sh in sorted(out):
+        if merged and merged[-1][2] == sh and x0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], x1), sh)
+        else:
+            merged.append((x0, x1, sh))
+    return merged
+
+
+# ---------------------------------------------------------------------------
+CUE_SCALES = (1.0, 0.85, 0.72, 0.6)
+
+
+def _find_clef_changes(ps: PageSymbols, staff: Staff, content: list[CC], u: float) -> list[tuple[float, str, list[CC]]]:
+    """Cue-size clefs in the middle of a staff (treble <-> bass). Classified against the clef templates at
+    several scales; real cue clefs score 0.55-0.75, noteheads/stems/digits stay below ~0.35. C clefs are not
+    supported (they would be reported as a clef that cannot be read)."""
+    mid = (staff.top + staff.bottom) / 2
+    out: list[tuple[float, str, list[CC]]] = []
+    cands = [c for c in content if not c.used and 1.5 * u <= c.h <= 7.8 * u and 0.8 * u <= c.w <= 3.4 * u
+             and c.area >= 0.5 * u * u and abs(c.cy - mid) <= 1.8 * u]
+    for c in sorted(cands, key=lambda c: c.x0):
+        if c.used:
+            continue
+        group = [c]
+        for d in content:      # clef-F dots can be separate components
+            if d is c or d.used or d in cands:
+                continue
+            if max(d.w, d.h) <= 0.75 * u and c.x1 - 0.4 * u <= d.x0 <= c.x1 + 1.2 * u and c.y0 - 0.3 * u <= d.cy <= c.y1 + 0.3 * u:
+                group.append(d)
+        best: tuple[str | None, float] = (None, 0.0)
+        for grp in ([c] + [d for d in group[1:]], [c]) if len(group) > 1 else ([c],):
+            ux0 = min(g.x0 for g in grp); ux1 = max(g.x1 for g in grp)
+            uy0 = min(g.y0 for g in grp); uy1 = max(g.y1 for g in grp)
+            um = np.zeros((uy1 - uy0, ux1 - ux0), bool)
+            for g in grp:
+                um[g.y0 - uy0:g.y1 - uy0, g.x0 - ux0:g.x1 - ux0] |= cc_mask(ps, g)
+            for sc_ in CUE_SCALES:
+                lab, sc = classify_shape(um, u * sc_, allowed=("clefG", "clefF"))
+                if lab and sc > best[1]:
+                    best = (lab, sc)
+                    used = grp
+        accept = False
+        if best[0]:
+            ux0 = min(g.x0 for g in used); ux1 = max(g.x1 for g in used)
+            uy0 = min(g.y0 for g in used); uy1 = max(g.y1 for g in used)
+            hh, ww = (uy1 - uy0) / u, (ux1 - ux0) / u
+            if best[1] >= 0.5:
+                accept = True
+            elif best[1] >= 0.38:
+                # older engravings draw clefs differently from the template fonts: accept a weaker match only if
+                # the geometry is clef-like (G: tall with a closed loop; F: compact blob with its two dots)
+                if best[0] == "clefG":
+                    um2 = np.zeros((uy1 - uy0, ux1 - ux0), bool)
+                    for g in used:
+                        um2[g.y0 - uy0:g.y1 - uy0, g.x0 - ux0:g.x1 - ux0] |= cc_mask(ps, g)
+                    accept = 4.2 <= hh <= 7.8 and 1.4 <= ww <= 3.2 and _holes(um2, 0.05 * u * u) >= 1
+                else:
+                    accept = 2.2 <= hh <= 3.7 and 1.7 <= ww <= 3.4
+        if accept:
+            for g in used:
+                g.used = True
+            out.append(((min(g.x0 for g in used) + max(g.x1 for g in used)) / 2, "G" if best[0] == "clefG" else "F", used))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +600,18 @@ def analyze_staff(
     header = analyze_header(ps, staff, items, opened)
     content = [c for c in items if not c.used and c.x0 >= header.end_x - 0.4 * u]
     hx = header.end_x
+
+    # --- clef changes in the middle of the staff (cue-size clefs)
+    clef_found = _find_clef_changes(ps, staff, content, u)
+    clef_changes = sorted((x, cl) for x, cl, _ in clef_found)
+    # a cue clef next to a note must not look like a flag/beam/stem to the rhythm code: erase its ink
+    for _, _, grp in clef_found:
+        for g in grp:
+            nl[g.y0:g.y1, g.x0:g.x1][cc_mask(ps, g)] = 0
+
+    # --- 8va / 8vb / 15ma brackets (label + dashed line)
+    ottava = _find_ottava(ps, staff, u, warn)
+    content = [c for c in content if not c.used]
 
     # --- classify symbol-like CCs: accidentals and rests
     accs: list[CC] = []
@@ -396,7 +635,7 @@ def analyze_staff(
     x_to = int(min(W, staff.x1 + 2))
     heads: list[Head] = []
     used_mask = np.zeros(nl.shape, dtype=bool)
-    for c in accs + rest_ccs:
+    for c in accs + rest_ccs + [g for _, _, grp in clef_found for g in grp]:
         pad_ = int(0.3 * u)
         used_mask[max(0, c.y0 - pad_):c.y1 + pad_, max(0, c.x0 - pad_):c.x1 + pad_] = True
 
@@ -489,13 +728,21 @@ def analyze_staff(
     # --- stems
     bar_cols = _barline_columns(nl, staff, hx, u)
     for h in heads:
-        h.stem = _find_stem(nl, h.cx, h.cy, u)
-        # a "stem" that is really a barline (e.g. a lyric letter touching a barline) is not a stem
+        h.stem = h.raw_stem = _find_stem(nl, h.cx, h.cy, u)
+    # a "stem" that is really a barline (e.g. a lyric letter touching a barline) is not a stem - unless a
+    # head INSIDE the staff has the same stem (a long chord stem also crosses the whole staff height)
+    inside_stems = [h.stem[0] for h in heads if h.stem is not None and -1 <= h.pos <= 9]
+    for h in heads:
         if h.stem is not None and (h.pos < -1 or h.pos > 9) and any(a - 1.5 <= h.stem[0] <= b + 1.5 for a, b in bar_cols):
-            h.stem = None
+            if not any(abs(h.stem[0] - x) <= 1.5 for x in inside_stems):
+                h.stem = None
     # evidence for notes outside the staff: a ledger line (may vanish in low-res scans), or - only for
     # notes within two ledger lines of the staff - a stem
     heads = [h for h in heads if (h.stem is not None and -4 <= h.pos <= 12) or _ledger_ok(bwimg, h, staff, u, nz.thickness)]
+    # a head that has real ledger-line evidence keeps its stem even if that stem runs through the whole staff
+    for h in heads:
+        if h.stem is None and h.raw_stem is not None and (h.pos < -1 or h.pos > 9):
+            h.stem = h.raw_stem
     # hollow heads: a half note must have a stem; a whole note must be wide like a whole-note ring.
     # (letters such as O, D, B, Q have counters shaped like a notehead interior)
     heads = [h for h in heads if not h.hollow or (h.stem is not None if h.kind == "holeHalf" else h.stem is not None or h.outer_w >= 1.3 * u)]
@@ -593,12 +840,64 @@ def analyze_staff(
     # --- barlines
     barlines = _find_barlines(nl, staff, hx, heads, u)
 
-    ana = StaffAnalysis(staff, header, sorted(chords, key=lambda c: c.x), rests, barlines, warn)
+    ana = StaffAnalysis(staff, header, sorted(chords, key=lambda c: c.x), rests, barlines, warn, clef_changes=clef_changes, ottava=ottava)
+    ana.tgroups = _triplet_candidates(ana.chords, nl, u)
     # chord x / extents
     for ch in ana.chords:
         ch.x0 = min(h.x0 for h in ch.heads)
         ch.x1 = max(h.x1 for h in ch.heads)
     return ana
+
+
+# ---------------------------------------------------------------------------
+def _beam_connected(nl: np.ndarray, a: Chord, b: Chord, u: float) -> bool:
+    """Is there one continuous beam bar between the stem ends of two chords?"""
+    if a.stem is None or b.stem is None or a.up != b.up:
+        return False
+    xa, xb = a.stem[0], b.stem[0]
+    if not 0.8 * u <= xb - xa <= 6.0 * u:
+        return False
+    ya = a.stem[1] if a.up else a.stem[2]
+    yb = b.stem[1] if b.up else b.stem[2]
+    off = 0.22 * u if a.up else -0.22 * u
+    n = max(8, int(xb - xa))
+    hit = 0
+    tot = 0
+    H, W = nl.shape
+    for k in range(1, n):
+        t = k / n
+        x = int(round(xa + (xb - xa) * t))
+        y = int(round(ya + (yb - ya) * t + off))
+        if 1 <= y < H - 1 and 0 <= x < W:
+            tot += 1
+            hit += bool(nl[y - 1:y + 2, x].any())
+    return tot > 0 and hit / tot >= 0.9
+
+
+def _triplet_candidates(chords: list[Chord], nl: np.ndarray, u: float) -> list[list[Chord]]:
+    """Beamed groups of EXACTLY three single-beam (eighth) chords with even spacing. Whether they really are
+    triplets is decided later, per measure, by checking that the measure only adds up that way."""
+    cs = [c for c in sorted(chords, key=lambda c: c.x)
+          if c.stem is not None and c.beams == 1 and c.dots == 0 and not any(h.hollow for h in c.heads)]
+    groups: list[list[Chord]] = []
+    cur: list[Chord] = []
+    for c in cs:
+        if cur and _beam_connected(nl, cur[-1], c, u):
+            cur.append(c)
+        else:
+            if cur:
+                groups.append(cur)
+            cur = [c]
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        if len(g) != 3:
+            continue
+        g1, g2 = g[1].x - g[0].x, g[2].x - g[1].x
+        if g2 > 0 and 0.6 <= g1 / g2 <= 1.65:
+            out.append(g)
+    return out
 
 
 # ---------------------------------------------------------------------------
