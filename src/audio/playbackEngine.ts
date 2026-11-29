@@ -3,6 +3,7 @@ import type { PlaybackActivity, Song, TransportState } from '@/types/music'
 import { createStore, type Store } from '@/utils/store'
 import { PianoInstrument } from './pianoInstrument'
 import { unlockIOSAudio } from './iosUnlock'
+import type { RecordedNote } from '@/music/recording'
 
 const LOOKAHEAD_SEC = 0.12
 const TIMER_MS = 25
@@ -39,6 +40,9 @@ export class PlaybackEngine {
   private metronomeVolume = 0.6
   private audioError: string | null = null
   private userHeld = new Set<number>()
+  private recording: { pending: Map<number, { start: number; vel: number }>; notes: RecordedNote[] } | null = null
+  /** Number of notes captured so far (for the UI). */
+  readonly recordedCount: Store<number> = createStore(0)
 
   get started(): boolean {
     return Tone.getContext().state === 'running'
@@ -156,14 +160,48 @@ export class PlaybackEngine {
     if (!(await this.ensureStarted())) return
     if (this.userHeld.has(midi)) return
     this.userHeld.add(midi)
+    this.recording?.pending.set(midi, { start: Tone.now(), vel: velocity })
     this.piano.triggerAttack(midi, velocity)
     this.userNotes.set(new Set(this.userHeld))
   }
 
   noteOff(midi: number): void {
     if (!this.userHeld.delete(midi)) return
+    this.finishRecordedNote(midi)
     this.piano.triggerRelease(midi)
     this.userNotes.set(new Set(this.userHeld))
+  }
+
+  // ---- recording the played notes ---------------------------------------
+
+  get isRecording(): boolean {
+    return this.recording !== null
+  }
+
+  async startRecording(): Promise<boolean> {
+    if (!(await this.ensureStarted())) return false
+    this.stop()
+    this.recording = { pending: new Map(), notes: [] }
+    this.recordedCount.set(0)
+    return true
+  }
+
+  /** Stops recording and returns the played notes (still-held notes are closed at the stop time). */
+  stopRecording(): RecordedNote[] {
+    const rec = this.recording
+    if (!rec) return []
+    for (const midi of [...rec.pending.keys()]) this.finishRecordedNote(midi)
+    this.recording = null
+    return rec.notes
+  }
+
+  private finishRecordedNote(midi: number): void {
+    const rec = this.recording
+    const p = rec?.pending.get(midi)
+    if (!rec || !p) return
+    rec.pending.delete(midi)
+    rec.notes.push({ midi, startSec: p.start, endSec: Math.max(Tone.now(), p.start + 0.05), velocity: p.vel })
+    this.recordedCount.set(rec.notes.length)
   }
 
   // ---- internals ---------------------------------------------------------

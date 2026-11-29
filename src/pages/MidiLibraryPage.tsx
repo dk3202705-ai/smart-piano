@@ -6,6 +6,7 @@ import { useStudio } from '@/hooks/StudioContext'
 import { usePlayer } from '@/hooks/PlayerContext'
 import { LibraryList } from '@/components/ui/LibraryList'
 import { DEMOS } from '@/demo/demoSongs'
+import { ComposePanel } from '@/components/upload/ComposePanel'
 import type { LibraryItem } from '@/types/library'
 
 export function MidiLibraryPage({ go }: { go: (r: Route) => void }) {
@@ -60,6 +61,8 @@ export function MidiLibraryPage({ go }: { go: (r: Route) => void }) {
           }}
         />
       </div>
+
+      <ComposePanel />
 
       <section>
         <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">Your MIDI files</h2>

@@ -30,6 +30,8 @@ interface StudioApi {
   recognize(): Promise<void>
   cancelRecognition(): void
   importMidi(file: File): Promise<boolean>
+  /** Loads a created song (recording / typed notes), saves it to My Music and optionally plays it. */
+  addSong(song: Song, play?: boolean): Promise<void>
   loadSongDirect(song: Song, source: LibraryItem['source']): Promise<void>
   openLibraryItem(item: LibraryItem): Promise<void>
   libraryVersion: number
@@ -105,6 +107,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     },
     [player, save, toast],
+  )
+
+  const addSong = useCallback(
+    async (song: Song, play = true) => {
+      replaceSheet(null)
+      setRecognition(IDLE)
+      player.loadSong(song)
+      await save({
+        id: newId(),
+        title: song.title,
+        source: 'midi',
+        createdAt: Date.now(),
+        durationSec: song.durationSec,
+        noteCount: song.notes.length,
+        song,
+      })
+      toast.show(`Saved "${song.title}" to My Music (${song.notes.length} notes)`, 'success')
+      if (play) player.play()
+    },
+    [player, replaceSheet, save, toast],
   )
 
   const addFile = useCallback(
@@ -227,8 +249,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const busy = recognition.phase === 'uploading' || recognition.phase === 'running'
   const api = useMemo<StudioApi>(
-    () => ({ sheet, recognition, loadError, busy, addFile, removeSheet, recognize, cancelRecognition, importMidi, loadSongDirect, openLibraryItem, libraryVersion }),
-    [sheet, recognition, loadError, busy, addFile, removeSheet, recognize, cancelRecognition, importMidi, loadSongDirect, openLibraryItem, libraryVersion],
+    () => ({ sheet, recognition, loadError, busy, addFile, removeSheet, recognize, cancelRecognition, importMidi, addSong, loadSongDirect, openLibraryItem, libraryVersion }),
+    [sheet, recognition, loadError, busy, addFile, removeSheet, recognize, cancelRecognition, importMidi, addSong, loadSongDirect, openLibraryItem, libraryVersion],
   )
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>
 }
