@@ -111,13 +111,14 @@ by note (pitch, start, duration).
 | 10 test pieces engraved with the Leipzig font (single/grand staff, key signatures, accidentals, dotted rhythms, beamed 8ths/16ths, rests, 3/4, 6/8, multiple systems, 4-page PDF) | 100% pitch, onset and duration |
 | Other engraving fonts (Bravura / Leland / Gootville / Petaluma) | 99% / 99% / 96% / 94% (the template bank was built from these fonts, so only Gootville is partly held-out evidence) |
 | Rotation ±1°, JPEG q60, 0.6× scale, noise | stays at 100% on simple pieces; the dense rhythm piece drops to 83% below ~9 px staff spacing |
+| Song sheet with title, tempo mark, chord symbols, lyrics and block chords (8 bars, 2 systems) | 100% at full size; 96% at half size; 92% at 0.4× (staff spacing ~6 px); below that the recognizer refuses instead of guessing |
 | A small real-world JPEG (beginner C-major scale with coloured letter names) | 30/30 notes, correct pitches and durations |
 
 **Not supported / not read by the built-in recognizer:** handwriting, phone photos with shadows, scans below ~150 dpi,
 clefs other than treble/bass, ties (re-attacked), slurs, ornaments, dynamics, tuplets, grace notes, repeats, 32nd
 notes, multiple voices on one staff, tempo text (always 120 BPM, use the speed control). Warnings in the UI list
 what was skipped or looks inconsistent (e.g. measures whose durations do not add up). Pages without staves, blank
-pages, text pages and photos are rejected with an error rather than guessed at.
+pages, text pages and photos are rejected with an error rather than guessed at. Images with staff lines closer than ~3.5 px, or where large parts of the music cannot be read (missing staves, unreadable clefs at low resolution, measures that do not add up), are refused with an explanation.
 
 Audiveris is the more capable engine but was **not run** during development (no Java on the dev machine).
 

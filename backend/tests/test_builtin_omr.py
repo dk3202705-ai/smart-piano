@@ -251,3 +251,17 @@ def test_text_labels_and_logo_are_not_notes(tmp_path):
     nt, ng, pitch, full = score("melody", res)
     _REPORT.append(f"letters+logo overlay melody truth={nt} got={ng} pitch={pitch:.1%} full={full:.1%}")
     assert ng == nt and pitch >= 0.97
+
+
+def test_very_low_resolution_gets_a_clear_error():
+    """Staff space of ~3 px (a ~57 dpi web image) cannot be read: say so explicitly instead of guessing."""
+    import cv2
+
+    from app.omr.base import UnsupportedSheetError
+
+    img = cv2.imdecode(np.frombuffer(F.render_musicxml_to_png(PIECES["melody"].xml), np.uint8), cv2.IMREAD_GRAYSCALE)
+    tiny = cv2.resize(img, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)  # staff space ~3 px
+    path = Path(__import__("tempfile").mkdtemp()) / "tiny.png"
+    cv2.imwrite(str(path), tiny)
+    with pytest.raises(UnsupportedSheetError, match="resolution is too low"):
+        ENGINE.recognize(SourceDocument.open(path), lambda *_: None)

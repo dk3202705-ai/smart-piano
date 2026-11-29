@@ -112,6 +112,16 @@ def _max_vertical_run(mask: np.ndarray) -> int:
     return best
 
 
+def _has_notehead_hole(mask: np.ndarray, u: float) -> bool:
+    """True if the shape encloses a hole as big as the inside of a hollow notehead (> 0.3 u^2).
+    Sharps, flats and naturals only enclose tiny holes."""
+    m = np.pad(mask.astype(np.uint8), 1)
+    cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return False
+    return any(hier[0][i][3] >= 0 and cv2.contourArea(c) >= 0.3 * u * u for i, c in enumerate(cnts))
+
+
 def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.ndarray | None = None) -> Header:
     u = staff.unit
     hd = Header(end_x=staff.x0)
@@ -165,8 +175,12 @@ def analyze_header(ps: PageSymbols, staff: Staff, items: list[CC], opened: np.nd
         c = items[i]
         if c.x0 - hd.end_x > 1.8 * u or c.h < 1.5 * u or c.h > 3.4 * u or c.w > 1.5 * u:
             break
-        lab, sc = classify_shape(cc_mask(ps, c), u, allowed=ACC_LABELS)
-        if not lab or sc < 0.4 or lab == "natural":
+        cmask = cc_mask(ps, c)
+        if _has_notehead_hole(cmask, u):      # a whole-note ring (stack) is a note, not an accidental
+            break
+        lab, sc = classify_shape(cmask, u, allowed=ACC_LABELS)
+        # real key-signature glyphs match at >= 0.6; half-cut note rings only reach ~0.4
+        if not lab or sc < 0.5 or lab == "natural":
             break
         if kind is not None and lab != kind:
             break
@@ -473,16 +487,29 @@ def analyze_staff(
     heads = [h for h in heads if -8 <= h.pos <= 16]
 
     # --- stems
+    bar_cols = _barline_columns(nl, staff, hx, u)
     for h in heads:
         h.stem = _find_stem(nl, h.cx, h.cy, u)
-    # evidence for notes outside the staff: a ledger line (may vanish in low-res scans) or a stem
-    heads = [h for h in heads if h.stem is not None or _ledger_ok(bwimg, h, staff, u, nz.thickness)]
+        # a "stem" that is really a barline (e.g. a lyric letter touching a barline) is not a stem
+        if h.stem is not None and (h.pos < -1 or h.pos > 9) and any(a - 1.5 <= h.stem[0] <= b + 1.5 for a, b in bar_cols):
+            h.stem = None
+    # evidence for notes outside the staff: a ledger line (may vanish in low-res scans), or - only for
+    # notes within two ledger lines of the staff - a stem
+    heads = [h for h in heads if (h.stem is not None and -4 <= h.pos <= 12) or _ledger_ok(bwimg, h, staff, u, nz.thickness)]
     # hollow heads: a half note must have a stem; a whole note must be wide like a whole-note ring.
     # (letters such as O, D, B, Q have counters shaped like a notehead interior)
     heads = [h for h in heads if not h.hollow or (h.stem is not None if h.kind == "holeHalf" else h.stem is not None or h.outer_w >= 1.3 * u)]
 
     # --- group heads into chords
     chords = _group_chords(heads, u, nl)
+    # a real stem sticks out of the head cluster by >= ~2 staff spaces; vertically stacked whole-note
+    # rings can fake a "stem" by bridging into each other
+    for ch in chords:
+        if ch.stem is not None:
+            top = min(h.y0 for h in ch.heads)
+            bot = max(h.y1 for h in ch.heads)
+            if all(h.hollow for h in ch.heads) and max(top - ch.stem[1], ch.stem[2] - bot) < 1.8 * u:
+                ch.stem = None
 
     # --- accidentals -> heads
     for a in sorted(accs, key=lambda c: c.x0):
@@ -544,6 +571,9 @@ def analyze_staff(
     # --- rests
     rests: list[RestEv] = []
     for c in rest_ccs:
+        # rests live inside the staff; "=" signs of tempo marks, text and footers lie outside it
+        if not (staff.top - 0.2 * u <= c.cy <= staff.bottom + 0.2 * u):
+            continue
         lab = c.label
         if lab in ("rest1", "rest2"):
             lab = "rest1" if (c.cy - staff.top) < 1.5 * u else "rest2"
@@ -773,7 +803,8 @@ def _group_chords(heads: list[Head], u: float, nl: np.ndarray) -> list[Chord]:
     return chords
 
 
-def _find_barlines(nl: np.ndarray, staff: Staff, hx: float, heads: list[Head], u: float) -> list[float]:
+def _barline_columns(nl: np.ndarray, staff: Staff, hx: float, u: float) -> list[tuple[int, int]]:
+    """Runs of columns that are inked over the whole staff height (barline candidates)."""
     y0 = int(round(staff.top))
     y1 = int(round(staff.bottom)) + 1
     band = nl[y0:y1, :] > 0
@@ -782,15 +813,20 @@ def _find_barlines(nl: np.ndarray, staff: Staff, hx: float, heads: list[Head], u
     cols[: int(max(0, hx - 0.3 * u))] = False
     cols[int(staff.x1 + 3):] = False
     xs = np.flatnonzero(cols)
-    runs = []
+    runs: list[tuple[int, int]] = []
     if len(xs):
         start = prev = xs[0]
         for x in xs[1:]:
             if x - prev > 1:
-                runs.append((start, prev))
+                runs.append((int(start), int(prev)))
                 start = x
             prev = x
-        runs.append((start, prev))
+        runs.append((int(start), int(prev)))
+    return [(a, b) for a, b in runs if (b - a + 1) <= 1.4 * u]
+
+
+def _find_barlines(nl: np.ndarray, staff: Staff, hx: float, heads: list[Head], u: float) -> list[float]:
+    runs = _barline_columns(nl, staff, hx, u)
     out = []
     for a, b in runs:
         if (b - a + 1) > 1.4 * u:

@@ -19,7 +19,7 @@ from ..base import (
     RecognitionResult, RecognizedMeasure, RecognizedNote, UnsupportedSheetError,
 )
 from . import analyze as A
-from .layout import detect_staves, group_systems, normalize_page
+from .layout import TARGET_UNIT, detect_staves, group_systems, leftover_staff_line_runs, normalize_page
 from .symbols import CLEF_BASE, diatonic_to_midi, key_alters, label_components, remove_staff_lines
 
 LIMITATIONS = (
@@ -63,6 +63,7 @@ class BuiltinOpenCvEngine(OmrEngine):
         stats = {"pages": len(pages), "systems": 0, "staves": 0}
         first_error: Exception | None = None
         angles = []
+        low_res = False
 
         for pi, gray in enumerate(pages):
             frac0 = 0.05 + 0.85 * pi / len(pages)
@@ -75,6 +76,16 @@ class BuiltinOpenCvEngine(OmrEngine):
                 warnings.append(f"Page {pi + 1}: no staves found; skipped.")
                 continue
             angles.append(nz.angle)
+            missed = leftover_staff_line_runs(nz, staves)
+            if missed >= 3:
+                raise RecognitionFailedError(
+                    f"Page {pi + 1}: some staves could not be detected ({missed} unassigned staff-line bands). "
+                    "Reading only part of the page would give wrong music, so nothing was generated. "
+                    "Try a larger, sharper scan or install Audiveris.",
+                    f"{len(staves)} staves detected, {missed} leftover line bands",
+                )
+            if TARGET_UNIT / nz.scale < 6.0:
+                low_res = True
             systems = group_systems(nz, staves)
             stats["systems"] += len(systems)
             stats["staves"] += len(staves)
@@ -95,6 +106,12 @@ class BuiltinOpenCvEngine(OmrEngine):
             raise UnsupportedSheetError("No staves were found in this document.")
 
         progress("Building timeline", 0.93)
+        if low_res and any("clef not recognised" in w for w in warnings):
+            raise RecognitionFailedError(
+                "The image is very small (staff lines less than ~6 px apart) and the clefs could not be read, so the "
+                "notes cannot be trusted. Upload a larger version of the score (about 150 dpi or more).",
+                "low resolution + unreadable clef",
+            )
         result = self._build_result(measures, warnings, stats, len(pages))
         if not result.notes:
             raise RecognitionFailedError(
@@ -204,6 +221,10 @@ class BuiltinOpenCvEngine(OmrEngine):
             matched = any(abs(s - nominal) < 0.03 for s in sums)
             if matched or not sums:
                 mlen = nominal
+            elif mi == 0 and max(sums) < nominal:
+                mlen = max(sums)          # probably a pick-up measure (anacrusis)
+            elif max(sums) < nominal:
+                mlen = nominal            # notes missing: a bar is still a bar, do not shift everything after it
             else:
                 mlen = max(sums)
             if sums and not matched:
@@ -254,6 +275,22 @@ class BuiltinOpenCvEngine(OmrEngine):
             out_measures.append(RecognizedMeasure(index, m.page, round(beat, 4), round(beat + mlen, 4), BBox(bx, by, bw, bh)))
             beat += mlen
 
+        cells = [bool(evs) for m in measures for evs in m.events]
+        n_empty = cells.count(False)
+        if len(measures) >= 4 and cells and n_empty / len(cells) > 0.25:
+            raise RecognitionFailedError(
+                f"The result is not reliable: {n_empty} of {len(cells)} staff measures contain neither notes nor rests, "
+                "so a large part of the music was not read. This usually means the image is too small, blurry or "
+                "uneven. Try a larger / cleaner scan, or install Audiveris.",
+                f"{n_empty}/{len(cells)} empty staff measures",
+            )
+        if len(measures) >= 4 and n_mismatch / len(measures) > 0.5:
+            raise RecognitionFailedError(
+                f"The result is not reliable: in {n_mismatch} of {len(measures)} measures the note values do not add up "
+                "to the time signature. This usually means the image is too small or blurry, or the music uses notation "
+                "the built-in recognizer cannot read. Try a larger / cleaner scan or install Audiveris.",
+                f"{n_mismatch}/{len(measures)} measures inconsistent",
+            )
         if n_uncertain:
             warnings.append(f"{n_uncertain} note(s) had uncertain pitch or stem detection.")
         warnings.append("Tempo markings are not read; playback uses 120 BPM (change speed in the player).")

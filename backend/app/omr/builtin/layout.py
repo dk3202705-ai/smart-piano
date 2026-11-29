@@ -14,6 +14,7 @@ import numpy as np
 from ..base import UnsupportedSheetError
 
 TARGET_UNIT = 14.0
+MIN_UNIT_PX = 3.5  # below this the symbols are too small to classify (4 px still works, but is fragile)
 
 
 @dataclass
@@ -143,6 +144,13 @@ def normalize_page(gray: np.ndarray) -> Normalized:
             "No staff lines were found on this page. The built-in recognizer needs clean, printed sheet music.",
             f"estimated staff space {u0:.1f}px",
         )
+    if u0 < MIN_UNIT_PX:
+        raise UnsupportedSheetError(
+            f"The image resolution is too low to read the notes: the staff lines are only about {u0:.0f} px apart "
+            "(roughly 57 dpi). The recognizer needs at least ~4 px and works reliably from ~8 px (about 150 dpi). "
+            "Upload a larger version of the score, or export the PDF / image at a higher resolution.",
+            f"estimated staff space {u0:.1f}px",
+        )
     scale = TARGET_UNIT / u0
     if abs(scale - 1.0) < 0.04:
         scale = 1.0
@@ -249,3 +257,15 @@ def group_systems(nz: Normalized, staves: list[Staff]) -> list[list[Staff]]:
             s.system = si
             s.pos_in_system = pi
     return systems
+
+
+def leftover_staff_line_runs(nz: Normalized, staves: list[Staff]) -> int:
+    """Number of long horizontal line bands outside every detected staff. > 0 means some staves of the
+    page were not found (typically blurred / very small scans)."""
+    h, w = nz.binary.shape
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, int(0.12 * w)), 1))
+    lines = cv2.morphologyEx(nz.binary, cv2.MORPH_OPEN, k) > 0
+    for s in staves:
+        lines[max(0, int(s.top - 1.5 * s.unit)):int(s.bottom + 1.5 * s.unit) + 1, :] = False
+    rows = lines.sum(axis=1) >= 0.12 * w
+    return int(np.sum(np.diff(np.concatenate(([0], rows.astype(int)))) == 1))
